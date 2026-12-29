@@ -1,12 +1,10 @@
 name: Build Malody Audio Capture
 
 on:
+  push:
+    paths:
+      - ".github/workflows/build.yml"
   workflow_dispatch:
-    inputs:
-      source_url:
-        description: "Direct HTTPS download URL of the original Malody 4.3.7 APK (for example, a GitHub Release asset URL)"
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -14,16 +12,21 @@ permissions:
 jobs:
   patch-and-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MALODY_APK_URL: https://d.apkpure.net/b/APK/me.mugzone.malody?version=latest
     steps:
-      - name: Download original APK
+      - name: Download original Malody 4.3.7 APK
         shell: bash
         run: |
           set -euo pipefail
-          case "${{ inputs.source_url }}" in https://*) ;; *) echo "source_url must use HTTPS"; exit 1;; esac
-          curl -fL --retry 3 "${{ inputs.source_url }}" -o original.apk
+          curl --fail --location --retry 3 --retry-all-errors \
+            --user-agent "Mozilla/5.0 (compatible; GitHubActions)" \
+            "$MALODY_APK_URL" -o original.apk
           test -s original.apk
           file original.apk
           unzip -t original.apk >/dev/null
+          echo "Downloaded APK archive successfully."
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -38,12 +41,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fL https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool -o /usr/local/bin/apktool
-          curl -fL https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar -o /usr/local/bin/apktool.jar
+          curl --fail --location --retry 3 https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool -o /usr/local/bin/apktool
+          curl --fail --location --retry 3 https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar -o /usr/local/bin/apktool.jar
           chmod +x /usr/local/bin/apktool
           apktool --version
 
-      - name: Decode and enable playback capture
+      - name: Decode and verify original package
         shell: bash
         run: |
           set -euo pipefail
@@ -51,32 +54,63 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
-          p = Path("decoded/AndroidManifest.xml")
+
+          manifest = Path("decoded/AndroidManifest.xml")
           android = "{http://schemas.android.com/apk/res/android}"
-          tree = ET.parse(p)
-          root = tree.getroot()
+          root = ET.parse(manifest).getroot()
+
+          if root.attrib.get("package") != "me.mugzone.malody":
+              raise SystemExit(f"Unexpected package: {root.attrib.get('package')!r}")
+
+          version = root.attrib.get(android + "versionName", "")
+          if version != "4.3.7":
+              raise SystemExit(f"Expected Malody 4.3.7, got {version!r}")
+
           app = root.find("application")
           if app is None:
-              raise SystemExit("AndroidManifest.xml has no <application> element")
+              raise SystemExit("Manifest has no <application> element")
+
           app.set(android + "allowAudioPlaybackCapture", "true")
-          tree.write(p, encoding="utf-8", xml_declaration=True)
-          print("Set android:allowAudioPlaybackCapture=true")
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          ET.register_namespace("tools", "http://schemas.android.com/tools")
+          ET.ElementTree(root).write(manifest, encoding="utf-8", xml_declaration=True)
+
+          check = ET.parse(manifest).getroot().find("application")
+          actual = check.attrib.get(android + "allowAudioPlaybackCapture")
+          if actual != "true":
+              raise SystemExit("Could not set allowAudioPlaybackCapture")
+          print(f"Verified package/version: me.mugzone.malody {version}")
+          print("Enabled android:allowAudioPlaybackCapture=true")
           PY
-          grep -q 'allowAudioPlaybackCapture="true"' decoded/AndroidManifest.xml
 
       - name: Rebuild APK
-        run: apktool b decoded -o unsigned.apk
-
-      - name: Align and sign APK
         shell: bash
         run: |
           set -euo pipefail
-          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          apktool b decoded -o unsigned.apk
+          test -s unsigned.apk
+          unzip -t unsigned.apk >/dev/null
+
+      - name: Align, sign, and verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
           "$BUILD_TOOLS/zipalign" -f -p 4 unsigned.apk aligned.apk
-          keytool -genkeypair -v -keystore release.keystore -storepass android -keypass android -alias malody -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Malody Audio Capture"
-          "$BUILD_TOOLS/apksigner" sign --ks release.keystore --ks-pass pass:android --key-pass pass:android --out Malody-4.3.7-AudioCapture.apk aligned.apk
+
+          keytool -genkeypair -v \
+            -keystore release.keystore \
+            -storepass android -keypass android \
+            -alias malody -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Malody Audio Capture"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore --ks-pass pass:android --key-pass pass:android \
+            --out Malody-4.3.7-AudioCapture.apk aligned.apk
+
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs Malody-4.3.7-AudioCapture.apk
           unzip -t Malody-4.3.7-AudioCapture.apk >/dev/null
+          "$BUILD_TOOLS/aapt" dump badging Malody-4.3.7-AudioCapture.apk | head -n 1
           sha256sum Malody-4.3.7-AudioCapture.apk
 
       - name: Upload APK artifact
