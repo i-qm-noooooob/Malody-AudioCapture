@@ -53,6 +53,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          "$BUILD_TOOLS/aapt" dump badging original.apk | grep -F "package: name='me.mugzone.malody' versionCode='202' versionName='4.3.7'"
           apktool d -f original.apk -o decoded
           python3 - <<'PY'
           from pathlib import Path
@@ -64,10 +66,6 @@ jobs:
 
           if root.attrib.get("package") != "me.mugzone.malody":
               raise SystemExit(f"Unexpected package: {root.attrib.get('package')!r}")
-
-          version = root.attrib.get(android + "versionName", "")
-          if version != "4.3.7":
-              raise SystemExit(f"Expected Malody 4.3.7, got {version!r}")
 
           app = root.find("application")
           if app is None:
@@ -82,7 +80,7 @@ jobs:
           actual = check.attrib.get(android + "allowAudioPlaybackCapture")
           if actual != "true":
               raise SystemExit("Could not set allowAudioPlaybackCapture")
-          print(f"Verified package/version: me.mugzone.malody {version}")
+          print("Verified package/version: me.mugzone.malody 4.3.7 (202)")
           print("Enabled android:allowAudioPlaybackCapture=true")
           PY
 
